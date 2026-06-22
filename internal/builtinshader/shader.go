@@ -19,9 +19,7 @@ package builtinshader
 
 import (
 	"bytes"
-	"fmt"
 	"sync"
-	"text/template"
 )
 
 type Filter int
@@ -49,74 +47,6 @@ var (
 	shadersM sync.Mutex
 )
 
-var tmpl = template.Must(template.New("tmpl").Parse(`//kage:unit pixels
-
-package main
-
-{{if eq .Address .AddressRepeat}}
-func adjustSrcPosForAddressRepeat(p vec2) vec2 {
-	origin := imageSrc0Origin()
-	size := imageSrc0Size()
-	return mod(p - origin, size) + origin
-}
-{{end}}
-
-func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
-{{if eq .Filter .FilterNearest}}
-{{if eq .Address .AddressUnsafe}}
-	clr := imageSrc0UnsafeAt(srcPos)
-{{else if eq .Address .AddressClampToZero}}
-	clr := imageSrc0At(srcPos)
-{{else if eq .Address .AddressRepeat}}
-	clr := imageSrc0At(adjustSrcPosForAddressRepeat(srcPos))
-{{end}}
-{{else}}
-{{if eq .Filter .FilterLinear}}
-	p0 := srcPos - 1/2.0
-	p1 := srcPos + 1/2.0
-{{else if eq .Filter .FilterPixelated}}
-	// inversedScale is the size of the region on the source image.
-	// The size is the inverse of the geometry-matrix scale.
-	inversedScale := vec2(abs(dfdx(srcPos.x)), abs(dfdy(srcPos.y)))
-	// Cap the inversedScale to 1 as dfdx/dfdy is not accurate on some machines (#3182).
-	inversedScale = min(inversedScale, vec2(1))
-	p0 := srcPos - inversedScale/2.0
-	p1 := srcPos + inversedScale/2.0
-{{end}}
-
-{{if eq .Address .AddressRepeat}}
-	p0 = adjustSrcPosForAddressRepeat(p0)
-	p1 = adjustSrcPosForAddressRepeat(p1)
-{{end}}
-
-{{if eq .Address .AddressUnsafe}}
-	c0 := imageSrc0UnsafeAt(p0)
-	c1 := imageSrc0UnsafeAt(vec2(p1.x, p0.y))
-	c2 := imageSrc0UnsafeAt(vec2(p0.x, p1.y))
-	c3 := imageSrc0UnsafeAt(p1)
-{{else}}
-	c0 := imageSrc0At(p0)
-	c1 := imageSrc0At(vec2(p1.x, p0.y))
-	c2 := imageSrc0At(vec2(p0.x, p1.y))
-	c3 := imageSrc0At(p1)
-{{end}}
-
-{{if eq .Filter .FilterLinear}}
-	rate := fract(p1)
-{{else if eq .Filter .FilterPixelated}}
-	rate := clamp(fract(p1)/inversedScale, 0, 1)
-{{end}}
-	clr := mix(mix(c0, c1, rate.x), mix(c2, c3, rate.x), rate.y)
-{{end}}
-
-	// Apply the color scale.
-	clr *= color
-
-	return clr
-}
-
-`))
-
 // ShaderSource returns the built-in shader source based on the given parameters.
 func ShaderSource(filter Filter, address Address) []byte {
 	shadersM.Lock()
@@ -126,32 +56,81 @@ func ShaderSource(filter Filter, address Address) []byte {
 		return s
 	}
 
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, struct {
-		Filter             Filter
-		FilterNearest      Filter
-		FilterLinear       Filter
-		FilterPixelated    Filter
-		Address            Address
-		AddressUnsafe      Address
-		AddressClampToZero Address
-		AddressRepeat      Address
-	}{
-		Filter:             filter,
-		FilterNearest:      FilterNearest,
-		FilterLinear:       FilterLinear,
-		FilterPixelated:    FilterPixelated,
-		Address:            address,
-		AddressUnsafe:      AddressUnsafe,
-		AddressClampToZero: AddressClampToZero,
-		AddressRepeat:      AddressRepeat,
-	}); err != nil {
-		panic(fmt.Sprintf("builtinshader: tmpl.Execute failed: %v", err))
-	}
-
-	b := buf.Bytes()
+	b := buildShaderSource(filter, address)
 	shaders[filter][address] = b
 	return b
+}
+
+// buildShaderSource assembles the built-in fragment shader by concatenating the
+// fixed code blocks selected by the given parameters.
+//
+// This was previously rendered from a text/template. text/template depends on
+// reflection that some Go toolchains do not implement: evaluating {{.Field}}
+// goes through reflect.Value.MethodByName, and {{eq ...}} dispatches the eq
+// builtin via reflect.Value.Call. TinyGo stubs both with a panic, so the
+// template panicked on the first draw (the first ShaderSource call) of any
+// TinyGo build. Building the string directly removes that dependency — and a
+// text/template parse+execute on first use of each variant — while producing
+// byte-identical output.
+func buildShaderSource(filter Filter, address Address) []byte {
+	var b bytes.Buffer
+
+	b.WriteString("//kage:unit pixels\n\npackage main\n\n")
+
+	if address == AddressRepeat {
+		b.WriteString("\nfunc adjustSrcPosForAddressRepeat(p vec2) vec2 {\n\torigin := imageSrc0Origin()\n\tsize := imageSrc0Size()\n\treturn mod(p - origin, size) + origin\n}\n")
+	}
+
+	b.WriteString("\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n")
+
+	if filter == FilterNearest {
+		b.WriteString("\n")
+		switch address {
+		case AddressUnsafe:
+			b.WriteString("\n\tclr := imageSrc0UnsafeAt(srcPos)\n")
+		case AddressClampToZero:
+			b.WriteString("\n\tclr := imageSrc0At(srcPos)\n")
+		case AddressRepeat:
+			b.WriteString("\n\tclr := imageSrc0At(adjustSrcPosForAddressRepeat(srcPos))\n")
+		}
+		b.WriteString("\n")
+	} else {
+		b.WriteString("\n")
+		switch filter {
+		case FilterLinear:
+			b.WriteString("\n\tp0 := srcPos - 1/2.0\n\tp1 := srcPos + 1/2.0\n")
+		case FilterPixelated:
+			b.WriteString("\n\t// inversedScale is the size of the region on the source image.\n\t// The size is the inverse of the geometry-matrix scale.\n\tinversedScale := vec2(abs(dfdx(srcPos.x)), abs(dfdy(srcPos.y)))\n\t// Cap the inversedScale to 1 as dfdx/dfdy is not accurate on some machines (#3182).\n\tinversedScale = min(inversedScale, vec2(1))\n\tp0 := srcPos - inversedScale/2.0\n\tp1 := srcPos + inversedScale/2.0\n")
+		}
+
+		b.WriteString("\n\n")
+
+		if address == AddressRepeat {
+			b.WriteString("\n\tp0 = adjustSrcPosForAddressRepeat(p0)\n\tp1 = adjustSrcPosForAddressRepeat(p1)\n")
+		}
+
+		b.WriteString("\n\n")
+
+		if address == AddressUnsafe {
+			b.WriteString("\n\tc0 := imageSrc0UnsafeAt(p0)\n\tc1 := imageSrc0UnsafeAt(vec2(p1.x, p0.y))\n\tc2 := imageSrc0UnsafeAt(vec2(p0.x, p1.y))\n\tc3 := imageSrc0UnsafeAt(p1)\n")
+		} else {
+			b.WriteString("\n\tc0 := imageSrc0At(p0)\n\tc1 := imageSrc0At(vec2(p1.x, p0.y))\n\tc2 := imageSrc0At(vec2(p0.x, p1.y))\n\tc3 := imageSrc0At(p1)\n")
+		}
+
+		b.WriteString("\n\n")
+
+		switch filter {
+		case FilterLinear:
+			b.WriteString("\n\trate := fract(p1)\n")
+		case FilterPixelated:
+			b.WriteString("\n\trate := clamp(fract(p1)/inversedScale, 0, 1)\n")
+		}
+		b.WriteString("\n\tclr := mix(mix(c0, c1, rate.x), mix(c2, c3, rate.x), rate.y)\n")
+	}
+
+	b.WriteString("\n\n\t// Apply the color scale.\n\tclr *= color\n\n\treturn clr\n}\n\n")
+
+	return b.Bytes()
 }
 
 //ebitengine:shadersource
