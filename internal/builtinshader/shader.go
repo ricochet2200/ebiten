@@ -19,9 +19,7 @@ package builtinshader
 
 import (
 	"bytes"
-	"fmt"
 	"sync"
-	"text/template"
 )
 
 type Filter int
@@ -54,92 +52,83 @@ var (
 	shadersM sync.Mutex
 )
 
-var tmpl = template.Must(template.New("tmpl").Parse(`//kage:unit pixels
+// buildShaderSource writes the built-in Kage shader source for the given
+// parameters into buf.
+//
+// This was previously rendered from a text/template. text/template evaluates
+// {{.Field}} and the {{eq}} builtin through reflection — reflect.Value.Call and
+// friends — which TinyGo does not implement, so any binary that reached this
+// code panicked at runtime under a TinyGo build. Emitting the source directly
+// removes that dependency (and the parse+execute cost on first use of each
+// variant) while producing byte-for-byte the same output as the old template;
+// shader_equiv_test.go pins that equivalence across every parameter combination.
+//
+// The control flow below mirrors the original template line for line; the
+// literal chunks — including the blank lines the template emitted around its
+// actions — are reproduced exactly.
+func buildShaderSource(buf *bytes.Buffer, filter Filter, address Address, useColorM bool) {
+	buf.WriteString("//kage:unit pixels\n\npackage main\n\n")
 
-package main
+	if useColorM {
+		buf.WriteString("\nvar ColorMBody mat4\nvar ColorMTranslation vec4\n")
+	}
+	buf.WriteString("\n\n")
 
-{{if .UseColorM}}
-var ColorMBody mat4
-var ColorMTranslation vec4
-{{end}}
+	if address == AddressRepeat {
+		buf.WriteString("\nfunc adjustSrcPosForAddressRepeat(p vec2) vec2 {\n\torigin := imageSrc0Origin()\n\tsize := imageSrc0Size()\n\treturn mod(p - origin, size) + origin\n}\n")
+	}
+	buf.WriteString("\n\nfunc Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {\n")
 
-{{if eq .Address .AddressRepeat}}
-func adjustSrcPosForAddressRepeat(p vec2) vec2 {
-	origin := imageSrc0Origin()
-	size := imageSrc0Size()
-	return mod(p - origin, size) + origin
+	if filter == FilterNearest {
+		buf.WriteString("\n")
+		switch address {
+		case AddressUnsafe:
+			buf.WriteString("\n\tclr := imageSrc0UnsafeAt(srcPos)\n")
+		case AddressClampToZero:
+			buf.WriteString("\n\tclr := imageSrc0At(srcPos)\n")
+		case AddressRepeat:
+			buf.WriteString("\n\tclr := imageSrc0At(adjustSrcPosForAddressRepeat(srcPos))\n")
+		}
+		buf.WriteString("\n")
+	} else {
+		buf.WriteString("\n")
+		switch filter {
+		case FilterLinear:
+			buf.WriteString("\n\tp0 := srcPos - 1/2.0\n\tp1 := srcPos + 1/2.0\n")
+		case FilterPixelated:
+			buf.WriteString("\n\t// inversedScale is the size of the region on the source image.\n\t// The size is the inverse of the geometry-matrix scale.\n\tinversedScale := vec2(abs(dfdx(srcPos.x)), abs(dfdy(srcPos.y)))\n\t// Cap the inversedScale to 1 as dfdx/dfdy is not accurate on some machines (#3182).\n\tinversedScale = min(inversedScale, vec2(1))\n\tp0 := srcPos - inversedScale/2.0\n\tp1 := srcPos + inversedScale/2.0\n")
+		}
+		buf.WriteString("\n\n")
+
+		if address == AddressRepeat {
+			buf.WriteString("\n\tp0 = adjustSrcPosForAddressRepeat(p0)\n\tp1 = adjustSrcPosForAddressRepeat(p1)\n")
+		}
+		buf.WriteString("\n\n")
+
+		if address == AddressUnsafe {
+			buf.WriteString("\n\tc0 := imageSrc0UnsafeAt(p0)\n\tc1 := imageSrc0UnsafeAt(vec2(p1.x, p0.y))\n\tc2 := imageSrc0UnsafeAt(vec2(p0.x, p1.y))\n\tc3 := imageSrc0UnsafeAt(p1)\n")
+		} else {
+			buf.WriteString("\n\tc0 := imageSrc0At(p0)\n\tc1 := imageSrc0At(vec2(p1.x, p0.y))\n\tc2 := imageSrc0At(vec2(p0.x, p1.y))\n\tc3 := imageSrc0At(p1)\n")
+		}
+		buf.WriteString("\n\n")
+
+		switch filter {
+		case FilterLinear:
+			buf.WriteString("\n\trate := fract(p1)\n")
+		case FilterPixelated:
+			buf.WriteString("\n\trate := clamp(fract(p1)/inversedScale, 0, 1)\n")
+		}
+		buf.WriteString("\n\tclr := mix(mix(c0, c1, rate.x), mix(c2, c3, rate.x), rate.y)\n")
+	}
+	buf.WriteString("\n\n")
+
+	if useColorM {
+		buf.WriteString("\n\t// Un-premultiply alpha.\n\t// When the alpha is 0, 1-sign(alpha) is 1.0, which means division does nothing.\n\tclr.rgb /= clr.a + (1-sign(clr.a))\n\t// Apply the clr matrix.\n\tclr = (ColorMBody * clr) + ColorMTranslation\n\t// Premultiply alpha\n\tclr.rgb *= clr.a\n\t// Apply the color scale.\n\tclr *= color\n\t// Clamp the output.\n\tclr.rgb = min(clr.rgb, clr.a)\n")
+	} else {
+		buf.WriteString("\n\t// Apply the color scale.\n\tclr *= color\n")
+	}
+	buf.WriteString("\n\n\treturn clr\n}\n\n")
 }
-{{end}}
-
-func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 {
-{{if eq .Filter .FilterNearest}}
-{{if eq .Address .AddressUnsafe}}
-	clr := imageSrc0UnsafeAt(srcPos)
-{{else if eq .Address .AddressClampToZero}}
-	clr := imageSrc0At(srcPos)
-{{else if eq .Address .AddressRepeat}}
-	clr := imageSrc0At(adjustSrcPosForAddressRepeat(srcPos))
-{{end}}
-{{else}}
-{{if eq .Filter .FilterLinear}}
-	p0 := srcPos - 1/2.0
-	p1 := srcPos + 1/2.0
-{{else if eq .Filter .FilterPixelated}}
-	// inversedScale is the size of the region on the source image.
-	// The size is the inverse of the geometry-matrix scale.
-	inversedScale := vec2(abs(dfdx(srcPos.x)), abs(dfdy(srcPos.y)))
-	// Cap the inversedScale to 1 as dfdx/dfdy is not accurate on some machines (#3182).
-	inversedScale = min(inversedScale, vec2(1))
-	p0 := srcPos - inversedScale/2.0
-	p1 := srcPos + inversedScale/2.0
-{{end}}
-
-{{if eq .Address .AddressRepeat}}
-	p0 = adjustSrcPosForAddressRepeat(p0)
-	p1 = adjustSrcPosForAddressRepeat(p1)
-{{end}}
-
-{{if eq .Address .AddressUnsafe}}
-	c0 := imageSrc0UnsafeAt(p0)
-	c1 := imageSrc0UnsafeAt(vec2(p1.x, p0.y))
-	c2 := imageSrc0UnsafeAt(vec2(p0.x, p1.y))
-	c3 := imageSrc0UnsafeAt(p1)
-{{else}}
-	c0 := imageSrc0At(p0)
-	c1 := imageSrc0At(vec2(p1.x, p0.y))
-	c2 := imageSrc0At(vec2(p0.x, p1.y))
-	c3 := imageSrc0At(p1)
-{{end}}
-
-{{if eq .Filter .FilterLinear}}
-	rate := fract(p1)
-{{else if eq .Filter .FilterPixelated}}
-	rate := clamp(fract(p1)/inversedScale, 0, 1)
-{{end}}
-	clr := mix(mix(c0, c1, rate.x), mix(c2, c3, rate.x), rate.y)
-{{end}}
-
-{{if .UseColorM}}
-	// Un-premultiply alpha.
-	// When the alpha is 0, 1-sign(alpha) is 1.0, which means division does nothing.
-	clr.rgb /= clr.a + (1-sign(clr.a))
-	// Apply the clr matrix.
-	clr = (ColorMBody * clr) + ColorMTranslation
-	// Premultiply alpha
-	clr.rgb *= clr.a
-	// Apply the color scale.
-	clr *= color
-	// Clamp the output.
-	clr.rgb = min(clr.rgb, clr.a)
-{{else}}
-	// Apply the color scale.
-	clr *= color
-{{end}}
-
-	return clr
-}
-
-`))
 
 // ShaderSource returns the built-in shader source based on the given parameters.
 //
@@ -157,29 +146,7 @@ func ShaderSource(filter Filter, address Address, useColorM bool) []byte {
 	}
 
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, struct {
-		Filter             Filter
-		FilterNearest      Filter
-		FilterLinear       Filter
-		FilterPixelated    Filter
-		Address            Address
-		AddressUnsafe      Address
-		AddressClampToZero Address
-		AddressRepeat      Address
-		UseColorM          bool
-	}{
-		Filter:             filter,
-		FilterNearest:      FilterNearest,
-		FilterLinear:       FilterLinear,
-		FilterPixelated:    FilterPixelated,
-		Address:            address,
-		AddressUnsafe:      AddressUnsafe,
-		AddressClampToZero: AddressClampToZero,
-		AddressRepeat:      AddressRepeat,
-		UseColorM:          useColorM,
-	}); err != nil {
-		panic(fmt.Sprintf("builtinshader: tmpl.Execute failed: %v", err))
-	}
+	buildShaderSource(&buf, filter, address, useColorM)
 
 	b := buf.Bytes()
 	shaders[filter][address][c] = b
